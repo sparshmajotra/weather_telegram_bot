@@ -4,6 +4,7 @@ import os
 import requests
 import datetime
 import sqlite3
+import json
 
 from telegram import Update
 from telegram.ext import (
@@ -11,8 +12,7 @@ from telegram.ext import (
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-# Load config
-import json
+# Load configuration
 with open("config.json") as f:
     config = json.load(f)
 
@@ -26,7 +26,7 @@ def init_db():
         c = conn.cursor()
         c.execute('''CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY,
-            status TEXT CHECK(status IN ('subscribed', 'blocked')) NOT NULL
+            status TEXT CHECK(status IN ('subscribed', 'blocked', 'unsubscribed')) NOT NULL
         )''')
         conn.commit()
 
@@ -40,7 +40,10 @@ def get_user_status(user_id):
 def add_or_update_user(user_id, status):
     with sqlite3.connect(DB_PATH) as conn:
         c = conn.cursor()
-        c.execute("INSERT INTO users (id, status) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status", (user_id, status))
+        c.execute("""
+            INSERT INTO users (id, status) VALUES (?, ?)
+            ON CONFLICT(id) DO UPDATE SET status = excluded.status
+        """, (user_id, status))
         conn.commit()
 
 def get_users_by_status(status):
@@ -55,7 +58,7 @@ def count_users_by_status():
         c.execute("SELECT status, COUNT(*) FROM users GROUP BY status")
         return dict(c.fetchall())
 
-# Weather fetching function
+# --- Weather Fetching Function ---
 def get_weather(city: str) -> str:
     url = f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={API_KEY}&units=metric"
     response = requests.get(url)
@@ -69,12 +72,24 @@ def get_weather(city: str) -> str:
     feels_like = data["main"]["feels_like"]
     humidity = data["main"]["humidity"]
 
-    return (f"🌤️ Weather in {city}:\n"
-            f"🌡️ Temp: {temp}°C (feels like {feels_like}°C)\n"
-            f"💧 Humidity: {humidity}%\n"
-            f"🌈 Condition: {weather}")
+    return (
+        f"🌤️ Weather in {city}:\n"
+        f"🌡️ Temp: {temp}°C (feels like {feels_like}°C)\n"
+        f"💧 Humidity: {humidity}%\n"
+        f"🌈 Condition: {weather}"
+    )
 
-# Handlers
+# --- Command Handlers ---
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    welcome_msg = (
+        "👋 Welcome to the Weather Bot!\n\n"
+        "You can use the following commands:\n"
+        "/weather [city] - Get current weather\n"
+        "/subscribe - Subscribe to daily weather updates\n"
+        "/unsubscribe - Stop receiving daily updates"
+    )
+    await update.message.reply_text(welcome_msg)
+
 async def weather_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     parts = user_text.split(maxsplit=1)
@@ -91,11 +106,27 @@ async def subscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 You are blocked and cannot subscribe.")
         return
 
-    if status != "subscribed":
+    if status in [None, "unsubscribed"]:
         add_or_update_user(user_id, "subscribed")
         await update.message.reply_text("✅ You have subscribed to daily weather updates.")
-    else:
+    elif status == "subscribed":
         await update.message.reply_text("ℹ️ You are already subscribed.")
+
+
+
+async def unsubscribe(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_chat.id
+    status = get_user_status(user_id)
+
+    if status == "subscribed":
+        add_or_update_user(user_id, "unsubscribed")
+        await update.message.reply_text("❌ You have been unsubscribed from daily weather updates.")
+    elif status == "unsubscribed":
+        await update.message.reply_text("ℹ️ You are already unsubscribed.")
+    elif status == "blocked":
+        await update.message.reply_text("🚫 You are blocked and cannot manage subscriptions.")
+    else:
+        await update.message.reply_text("ℹ️ You are not currently subscribed.")
 
 async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_chat.id
@@ -104,10 +135,11 @@ async def admin_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     counts = count_users_by_status()
-    subscribed = counts.get("subscribed", 0)
-    blocked = counts.get("blocked", 0)
-
-    reply = f"👥 Subscribed Users: {subscribed}\n🚫 Blocked Users: {blocked}"
+    reply = (
+        f"👥 Subscribed: {counts.get('subscribed', 0)}\n"
+        f"❌ Unsubscribed: {counts.get('unsubscribed', 0)}\n"
+        f"🚫 Blocked: {counts.get('blocked', 0)}"
+    )
     await update.message.reply_text(reply)
 
 async def block_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -123,7 +155,7 @@ async def block_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     add_or_update_user(target_id, "blocked")
-    await update.message.reply_text(f"User {target_id} blocked.")
+    await update.message.reply_text(f"✅ User {target_id} has been blocked.")
 
 async def unblock_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_chat.id
@@ -138,10 +170,10 @@ async def unblock_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     add_or_update_user(target_id, "subscribed")
-    await update.message.reply_text(f"User {target_id} unblocked.")
+    await update.message.reply_text(f"✅ User {target_id} has been unblocked.")
 
-# Async job to send daily weather to all subscribers
-async def send_daily_weather(app):
+# --- Daily Weather Scheduler ---
+async def send_daily_weather(app): 
     users = get_users_by_status("subscribed")
     for user_id in users:
         try:
@@ -150,7 +182,6 @@ async def send_daily_weather(app):
         except Exception as e:
             print(f"❌ Failed to send weather to {user_id}: {e}")
 
-# Correct way to start scheduler on app startup
 async def on_startup(app):
     init_db()
     scheduler = AsyncIOScheduler()
@@ -158,22 +189,18 @@ async def on_startup(app):
     scheduler.start()
     print("✅ Scheduler started.")
 
+# --- Main ---
 if __name__ == "__main__":
     print("✅ Bot is starting...")
     app = ApplicationBuilder().token(config["TELEGRAM_BOT_TOKEN"]).build()
 
+    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("weather", weather_handler))
     app.add_handler(CommandHandler("subscribe", subscribe))
+    app.add_handler(CommandHandler("unsubscribe", unsubscribe))
     app.add_handler(CommandHandler("admin_users", admin_users))
     app.add_handler(CommandHandler("block", block_user))
     app.add_handler(CommandHandler("unblock", unblock_user))
 
     app.post_init = on_startup
-
     app.run_polling()
-
-
-
-
-    
-
