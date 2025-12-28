@@ -1,0 +1,4 @@
+{"typescript.tsserver.web.typeAcquisition.enabled": true,
+    "terminal.integrated.suggest.insertTrailingSpace": true,
+    "terminal.integrated.shellIntegration.environmentReporting": true
+}true
